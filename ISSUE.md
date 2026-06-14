@@ -104,4 +104,4 @@ if (fs.existsSync(binDir)) {
 
 ### If your OS is a Linux based, which one it is? (Include the version if relevant)
 
-Observed on Microsoft `ffx-1es-pool-centralus-max` Linux build agents (Ubuntu-based 1ES pool image). The reproduction is in `repro.sh` and reproduces from a clean clone on those agents 100% of the time. macOS and the same agent's Linux image with `enableGlobalVirtualStore: false` (the pnpm default) both produce mode `755` shims.
+Observed on Microsoft Azure DevOps `ffx-1es-pool-centralus-max` Linux build agents (1ES VHD pool image). The reproduction in `repro.sh` reproduces from a clean clone on those agents 100% of the time. macOS and the same Linux agent with `enableGlobalVirtualStore: false` (the pnpm default) both produce mode `755` shims.
