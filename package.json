@@ -1,0 +1,8 @@
+{
+  "name": "playground-pnpm-gvs-bin-bug",
+  "private": true,
+  "packageManager": "pnpm@11.5.3",
+  "dependencies": {
+    "cowsay": "1.6.0"
+  }
+}
