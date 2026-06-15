@@ -1,19 +1,8 @@
 {
   "name": "playground-pnpm-gvs-bin-bug",
   "private": true,
-  "packageManager": "pnpm@11.5.2",
+  "packageManager": "pnpm@11.5.3",
   "dependencies": {
-    "cowsay": "1.6.0",
-    "lage": "2.15.9",
-    "beachball": "2.64.2",
-    "concurrently": "7.6.0",
-    "jest": "30.2.0",
-    "knip": "6.11.0",
-    "playwright": "1.60.0",
-    "prettier": "3.8.3",
-    "rimraf": "3.0.2",
-    "semver": "7.8.0",
-    "typescript": "6.0.3",
-    "webpack": "5.105.3"
+    "cowsay": "1.6.0"
   }
 }
