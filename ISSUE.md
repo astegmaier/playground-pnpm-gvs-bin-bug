@@ -12,7 +12,7 @@ Bin shim creation (`@pnpm/bins.linker` / `@zkochan/cmd-shim`) under `enableGloba
 
 ### Link to the code that reproduces this issue or a replay of the bug
 
-https://github.com/astegmaier/playground-pnpm-gvs-bin-bug
+https://github.com/astegmaier/playground-pnpm-gvs-bin-bug — **WARNING: this playground does NOT currently reproduce the failure**. The minimal install runs to mode `755` on macOS, WSL Ubuntu, and other Linux hosts. The bug only fires on Microsoft Azure DevOps `ffx-1es-pool-centralus-{max,high}` Linux agents with a full ~5,420-package `office-bohemia` monorepo install. See the playground README's "What we know" and "Next steps" sections for the open questions.
 
 ### Reproduction steps
 
@@ -45,15 +45,15 @@ node_modules/.bin/cowsay hello
 
 ### Describe the Bug
 
-When `enableGlobalVirtualStore: true` is set, `pnpm install` on **Linux** writes the cmd-shim scripts under `node_modules/.bin/` *without* the executable bit. Any attempt to invoke them — directly, via `pnpm exec`, via `pnpm <script>` from `package.json`, or via a downstream task runner — fails immediately:
+**This issue is filed in DRAFT** — we have a deterministic, count-stable failure on one specific CI environment (5 of ~24 bin shims at mode `644` every build, on Microsoft 1ES `centralus-{max,high}` Linux agents installing a 5,420-package monorepo) but we have NOT yet isolated a portable reproduction. We do not know which 5 bins, why the count is exactly 5, or what flips the mode bit after pnpm's `chmodShim` call.
+
+When `enableGlobalVirtualStore: true` is set, `pnpm install` on the affected agents writes a consistent subset of the cmd-shim scripts under `node_modules/.bin/` *without* the executable bit. Any attempt to invoke them — directly, via `pnpm exec`, via `pnpm <script>` from `package.json`, or via a downstream task runner — fails immediately:
 
 ```
 $ node_modules/.bin/cowsay hello
 sh: 1: node_modules/.bin/cowsay: Permission denied
 [ELIFECYCLE] Command failed with exit code 126.
 ```
-
-The same install on macOS produces shims with mode `755` and runs correctly. The same install on Linux with `enableGlobalVirtualStore: false` (or the setting omitted) also produces mode `755`. Only the **GVS + Linux** combination drops the bit.
 
 The shim *contents* are correct — a normal `cmdShim` `#!/bin/sh` wrapper that `exec`s `node` against the target script in the global store. The `# cmd-shim-target=…` marker on the last line matches the source path, so on the next install pnpm's [warm-install fast path](https://github.com/pnpm/pnpm/blob/main/bins/linker/src/index.ts#L267-L280) takes the early `return` and never re-applies `chmod 755`.
 
