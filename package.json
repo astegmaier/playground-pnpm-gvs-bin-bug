@@ -1,8 +1,13 @@
 {
   "name": "playground-pnpm-gvs-bin-bug",
+  "version": "1.0.0",
   "private": true,
-  "packageManager": "pnpm@11.5.3",
+  "packageManager": "pnpm@11.7.0",
+  "description": "Repro: under enableGlobalVirtualStore on Linux, bins published without +x are linked non-executable",
   "dependencies": {
-    "cowsay": "1.6.0"
+    "lage": "2.15.9",
+    "rumdl": "0.2.4",
+    "storywright": "0.0.27-storybook7.9",
+    "prettier": "3.3.3"
   }
 }

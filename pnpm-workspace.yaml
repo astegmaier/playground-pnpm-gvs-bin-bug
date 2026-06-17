@@ -1,1 +1,13 @@
+packages: []
+
+# The bug only appears with the global virtual store, where a project's bins are
+# symlinks into <store>/links/... and the *target* (the package's bin file in the
+# store) is what must carry the executable bit.
 enableGlobalVirtualStore: true
+
+# nodeLinker: hoisted makes pnpm default preferSymlinkedExecutables to true, so
+# node_modules/.bin/<name> is a symlink to the bin source (matching Linux CI),
+# rather than a generated cmd-shim script (which would carry its own 0o755 and
+# hide the bug). See pnpm config/reader: preferSymlinkedExecutables defaults true
+# for nodeLinker: hoisted.
+nodeLinker: hoisted
