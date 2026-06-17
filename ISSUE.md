@@ -16,22 +16,20 @@ https://github.com/astegmaier/playground-pnpm-gvs-bin-bug
 
 ### Reproduction steps
 
-Linux + ext4 + a **cold** store are required (see "Describe the Bug" for why).
+Linux + a **cold** store are required (see "Describe the Bug" for why).
 
 #### `pnpm-workspace.yaml`
 
 ```yaml
 packages: []
-enableGlobalVirtualStore: true
-nodeLinker: hoisted          # makes preferSymlinkedExecutables default to true
+enableGlobalVirtualStore: true     # must be explicit — pnpm auto-disables it in CI
+preferSymlinkedExecutables: true   # .bin/<name> becomes a symlink to the store bin source
+packageImportMethod: hardlink      # share the 0o644 CAFS inode (also forces it on CoW FS)
 ```
 
-#### `.npmrc`
-
-```ini
-prefer-symlinked-executables=true
-package-import-method=hardlink   # the default on Linux ext4 (no reflink)
-```
+> In pnpm 11 these belong in `pnpm-workspace.yaml`, not `.npmrc` — only auth/registry are read
+> from `.npmrc`. Do **not** use `nodeLinker: hoisted`: it bypasses the global virtual store, so
+> the bin would point at a hoisted real dir instead of the store and the bug can't occur.
 
 #### `package.json`
 
@@ -50,8 +48,10 @@ package-import-method=hardlink   # the default on Linux ext4 (no reflink)
 affected package.)
 
 ```bash
-# fresh store each run — a warm store hides the bug
-pnpm install --store-dir "$(mktemp -d)"
+# COLD store: keep it inside the repo (same filesystem as node_modules → hardlink import)
+# via storeDir in pnpm-workspace.yaml, and wipe it before installing.
+rm -rf .pnpm node_modules
+pnpm install
 # .bin/<name> is a symlink; check the TARGET's mode, not the link's:
 for b in node_modules/.bin/*; do test -x "$b" || echo "NOT EXECUTABLE: $b"; done
 ```

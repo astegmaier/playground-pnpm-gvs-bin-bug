@@ -1,13 +1,32 @@
 packages: []
 
-# The bug only appears with the global virtual store, where a project's bins are
-# symlinks into <store>/links/... and the *target* (the package's bin file in the
-# store) is what must carry the executable bit.
+# --- What actually triggers this bug (verified against pnpm 11.7.0 + source/docs) ---
+
+# 1. The global virtual store. node_modules then contains symlinks into a central
+#    store at <storeDir>/links, and a package's bin SOURCE lives there. Must be set
+#    explicitly: pnpm auto-DISABLES enableGlobalVirtualStore when it detects CI.
 enableGlobalVirtualStore: true
 
-# nodeLinker: hoisted makes pnpm default preferSymlinkedExecutables to true, so
-# node_modules/.bin/<name> is a symlink to the bin source (matching Linux CI),
-# rather than a generated cmd-shim script (which would carry its own 0o755 and
-# hide the bug). See pnpm config/reader: preferSymlinkedExecutables defaults true
-# for nodeLinker: hoisted.
-nodeLinker: hoisted
+# 2. Symlinked executables. With this, node_modules/.bin/<name> is a SYMLINK to the
+#    bin source in the store, so the source's executable bit is what the shell needs.
+#    WITHOUT it, pnpm writes a cmd-shim *script* that runs the target via `node`
+#    (no +x required) and the bug is hidden. (Do NOT use nodeLinker: hoisted — that
+#    bypasses the global virtual store entirely; the bin would point at a hoisted
+#    real dir, not the store, and no links/ is created.)
+preferSymlinkedExecutables: true
+
+# 3. Hardlink import. The bug needs the store bin source to share its inode with the
+#    0o644 CAFS blob. On Linux ext4 'auto' already falls back to hardlink, but force
+#    it so the repro also holds on CoW filesystems (Btrfs/XFS/APFS), where 'auto'
+#    would reflink into a fresh inode and hide the bug (this is why macOS never repros).
+packageImportMethod: hardlink
+
+# --- Cache isolation: redirect ALL pnpm on-disk state into a repo-local, gitignored
+# .pnpm/ folder so `rm -rf .pnpm node_modules` gives a GUARANTEED COLD store, isolated
+# from every other pnpm cache on the machine. In pnpm 11 these MUST be here, not in
+# .npmrc (pnpm reads only auth/registry from .npmrc). Keeping the store inside the repo
+# also puts it on the same filesystem as node_modules, so the hardlink import above is
+# actually possible (a cross-disk store silently downgrades to copy).
+storeDir: .pnpm/store     # content-addressable blobs + the GVS links/ virtual store
+cacheDir: .pnpm/cache     # registry metadata + dlx cache
+stateDir: .pnpm/state     # pnpm state (pnpm-state.json, etc.)
