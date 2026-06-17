@@ -4,11 +4,11 @@
 
 ### pnpm version
 
-11.7.0 (also reproduced under 11.5.2 and 11.5.3)
+11.7.0
 
 ### Which area(s) of pnpm are affected? (leave empty if unsure)
 
-global virtual store, bin linking
+bin linking, global virtual store
 
 ### Link to the code that reproduces this issue or a replay of the bug
 
@@ -16,20 +16,16 @@ https://github.com/astegmaier/playground-pnpm-gvs-bin-bug
 
 ### Reproduction steps
 
-Linux + a **cold** store are required (see "Describe the Bug" for why).
+Deterministic on Linux. From any host with Docker: `./docker-repro.sh`. The 3 steps it runs:
 
 #### `pnpm-workspace.yaml`
 
 ```yaml
 packages: []
-enableGlobalVirtualStore: true     # must be explicit — pnpm auto-disables it in CI
+enableGlobalVirtualStore: true
 preferSymlinkedExecutables: true   # .bin/<name> becomes a symlink to the store bin source
-packageImportMethod: hardlink      # share the 0o644 CAFS inode (also forces it on CoW FS)
+packageImportMethod: hardlink
 ```
-
-> In pnpm 11 these belong in `pnpm-workspace.yaml`, not `.npmrc` — only auth/registry are read
-> from `.npmrc`. Do **not** use `nodeLinker: hoisted`: it bypasses the global virtual store, so
-> the bin would point at a hoisted real dir instead of the store and the bug can't occur.
 
 #### `package.json`
 
@@ -44,87 +40,87 @@ packageImportMethod: hardlink      # share the 0o644 CAFS inode (also forces it 
 }
 ```
 
-(All four publish their bin file at mode `0o644` — that is the defining property of an
-affected package.)
+(All four publish their bin file at mode `0o644` — the defining property of an affected package.)
 
 ```bash
-# COLD store: keep it inside the repo (same filesystem as node_modules → hardlink import)
-# via storeDir in pnpm-workspace.yaml, and wipe it before installing.
-rm -rf .pnpm node_modules
+# 1. Normal install: .bin/<name> is created fresh, so ensureExecutable/fixBin runs and the
+#    store bin becomes 0o755. (Represents the build that saves the cached node_modules.)
 pnpm install
-# .bin/<name> is a symlink; check the TARGET's mode, not the link's:
-for b in node_modules/.bin/*; do test -x "$b" || echo "NOT EXECUTABLE: $b"; done
+
+# 2. Reset the store bins to 0o644 while leaving node_modules/.bin in place. This is the
+#    on-disk state CI produces when it restores an independently-cached pnpm store that was
+#    seeded by `pnpm fetch` (which leaves bins 0o644) underneath a cached node_modules:
+for b in node_modules/.bin/*; do chmod 644 "$(readlink -f "$b")"; done
+
+# 3. Incremental install: linkBin early-returns (the .bin symlink already points at the
+#    target) and never re-runs ensureExecutable, so the bin stays 0o644.
+pnpm install
+
+# The bin is now non-executable:
+stat -c '%a' "$(readlink -f node_modules/.bin/lage)"   # -> 644
+node_modules/.bin/lage --help                          # -> sh: lage: Permission denied (exit 126)
 ```
 
 ### Actual behavior
 
-A subset of the `0o644`-published bins is linked non-executable. `node_modules/.bin/lage`
-is a symlink, and its target in the store is `0o644`:
+`node_modules/.bin/lage` is a symlink whose target in the store is `0o644`, so executing it
+fails:
 
 ```
-$ ls -l node_modules/.bin/lage
-lrwxrwxrwx ... node_modules/.bin/lage -> ../lage/dist/lage.js
 $ stat -c '%a' "$(readlink -f node_modules/.bin/lage)"
 644
-$ lage --version
-sh: 1: lage: Permission denied      # exit code 126
+$ node_modules/.bin/lage --help
+sh: 1: lage: Permission denied   # exit 126
 ```
-
-On a **cold** store this is **deterministic**: *every* `0o644`-published bin is affected, on
-every install. (A diagnostic build that stat'd the symlink targets showed all five candidates
-at `targetMode=644`/`666` with `nlink=2` — i.e. the bin source is a hardlink to the non-exec
-CAFS blob, and `fixBin`'s `chmod(0o755)` was never applied; if it had run the mode would be
-`755` regardless of umask.) It only *looks* intermittent across CI runs because a warm store
-cache carries a previously-fixed `0o755` forward.
 
 ### Describe the Bug
 
-With `enableGlobalVirtualStore`, `node_modules/.bin/<name>` is a **symlink** into
-`<store>/links/<pkg>@<ver>/.../`, so the executable bit must live on the **target** (the bin
-source in the store), not on the link.
+`linkBin` in `@pnpm/bins.linker` (`bins/linker/src/index.ts`) has a fast-path at the top:
 
-A package's bin file gets its executable bit from one of two places:
+```ts
+// Skip if the existing bin already references the correct target.
+const stat = await fs.lstat(externalBinPath)
+if (stat.isSymbolicLink()) {
+  const target = await fs.readlink(externalBinPath)
+  if (target === cmd.path || path.resolve(binsDir, target) === path.resolve(cmd.path)) {
+    return   // returns BEFORE ensureExecutable()
+  }
+}
+```
 
-1. **The published tarball.** If the bin was published `0o755`, pnpm stores it as a CAFS
-   *exec* blob and every link is executable. These packages are never affected
-   (`typescript`, `eslint`, ...).
-2. **`bin-links`' `fixBin`**, invoked by `linkBin` -> `ensureExecutable` as
-   `chmod(source, 0o755)`. Packages published `0o644` (`lage`, `rumdl`, `storywright`,
-   `prettier`, ...) depend **entirely** on this step.
+It returns **before** `ensureExecutable()` → `bin-links` `fixBin` → `chmod(0o755)`. So when
+`node_modules/.bin/<name>` already exists pointing at the correct target, `pnpm install` never
+re-asserts the executable bit. If the target — the package's bin file in the global virtual
+store — is non-executable at that moment, it stays non-executable, and the install still
+succeeds.
 
-On Linux ext4, reflinks are unsupported, so `packageImportMethod` falls back to **hardlink**:
-the store bin source shares its inode with the CAFS `0o644` blob (`nlink=2`). For these bins
-`fixBin`'s `chmod(0o755)` is **never applied**, so the bin is left at `0o644` — and executing
-the `.bin` symlink yields `Permission denied` (exit 126).
+Both conditions arise naturally with the global virtual store on Linux:
 
-The defining symptoms:
+1. **The store bin is `0o644`.** `pnpm fetch` (used to pre-seed stores in CI/VHD images)
+   populates the store **without** linking or chmod-ing bins. Packages that publish their bin
+   at `0o644` (`lage`, `rumdl`, `storywright`, `prettier`, …) rely entirely on `fixBin` for
+   `+x`; packages published `0o755` (`typescript`, `eslint`) are immune.
+2. **`.bin/<name>` already exists.** CI does incremental installs and caches the pnpm store
+   and `node_modules` independently. Restoring a `pnpm fetch`-seeded (`0o644`) store cache
+   under a `node_modules` cache whose `.bin` symlinks already exist is exactly the early-return
+   precondition.
 
-- **Only bins published without `+x` are ever affected** (confirmed by inspecting tarball
-  modes: affected bins are `-rw-r--r--`, immune bins are `-rwxr-xr-x`).
-- **Deterministic on a cold store** — *all* `0o644`-published bins, every install. A diagnostic
-  build that stat'd the symlink targets reported `targetMode=644`/`666` (the umask default for
-  a CAFS non-exec blob) with `nlink=2` for every candidate; a successful `fixBin` chmod would
-  have produced `755` regardless of umask, proving the chmod never ran.
-- **Warm store hides it.** Once the shared CAFS inode is flipped to `0o755` (by an earlier
-  install's `fixBin` or workaround), the global store keeps it, so later runs see fewer/zero
-  broken bins — which is what makes it *look* like a race across CI builds.
-- **Linux only.** macOS/Windows import via reflink/copy (a fresh inode, copy-on-write), so the
-  store bin never shares the `0o644` CAFS inode. Even forcing `package-import-method=hardlink`
-  on macOS yields a fresh inode (`nlink=1`) and the chmod sticks, so it cannot reproduce there.
+Under the global virtual store, `.bin/<name>` is a **symlink** to the store bin, so the kernel
+execs the **target**; the target's missing `+x` is what produces `Permission denied`. (Without
+`preferSymlinkedExecutables`, pnpm writes a cmd-shim *script* that runs the target via `node`,
+needing no `+x`, which hides the bug.)
 
-Likely-relevant code in `@pnpm/bins.linker` (`bins/linker/src/index.ts`): `linkBin` has a
-fast-path at the top that returns **before** `ensureExecutable` when `node_modules/.bin/<name>`
-already exists as a symlink pointing at `cmd.path` ("Skip if the existing bin already
-references the correct target"). Under the global virtual store the `.bin` symlink is
-materialized by store population before any `fixBin` pass, so every subsequent `linkBin`
-early-returns and the `chmod(0o755)` on a `0o644`-published bin never runs. (The
-`preferSymlinkedExecutables` branch that *would* chmod is never reached.)
+This does **not** reproduce on a cold store (fresh `node_modules`): `.bin/<name>` doesn't exist
+yet, the early-return doesn't fire, `fixBin` runs, and bins come out `0o755`. It needs the
+incremental/cached state. It also does not reproduce on macOS/Windows (reflink/copy import) —
+hence the Docker-based repro.
 
 ### Expected Behavior
 
-Every linked bin is executable regardless of the published mode, import method, or store
-warmth — i.e. `fixBin`'s `chmod(0o755)` on the bin source is guaranteed to take effect before
-the install completes (or the symlink points at an exec-mode store blob).
+Every linked bin is executable after `pnpm install`, regardless of the store bin's current mode
+or whether `.bin/<name>` already exists. The fix is to re-assert executability on the
+early-return path (run `ensureExecutable` when the target lacks `+x` before returning), or to
+ensure the store-seeding path (`pnpm fetch`) leaves bins executable.
 
 ### Which Node.js version are you using?
 
@@ -138,4 +134,4 @@ the install completes (or the symlink points at an exec-mode store blob).
 
 ### If your OS is a Linux based, which one it is? (Include the version if relevant)
 
-Ubuntu 22.04 (Azure 1ES `ffx-1es-pool-centralus-*`), ext4.
+Debian 12 (container) / Ubuntu 22.04 (Azure 1ES), ext4/overlayfs.

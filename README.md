@@ -1,88 +1,113 @@
-# `enableGlobalVirtualStore`: bins published without `+x` are linked non-executable on Linux
+# pnpm GVS: `node_modules/.bin/<name>` left non-executable on incremental installs
 
-Under `enableGlobalVirtualStore: true` on **Linux**, a dependency whose bin file is
-**published without the executable bit** can end up linked into `node_modules/.bin/`
-non-executable, so the first attempt to run it dies with:
+Under `enableGlobalVirtualStore` on **Linux**, `pnpm install` can leave bins in
+`node_modules/.bin/` **non-executable**, so running them dies with:
 
 ```
 sh: 1: lage: Permission denied
 [ELIFECYCLE] Command failed with exit code 126.
 ```
 
-## Why this happens (short version)
+This is **deterministic and reproducible** — see `./docker-repro.sh` below.
 
-With the global virtual store, `node_modules/.bin/<name>` is a **symlink** whose target is
-the package's bin file in the store (`<store>/links/<pkg>@<ver>/.../bin.js`). A symlink's own
-mode is always `lrwxrwxrwx`, so the thing that must be executable is the **target**.
+## TL;DR of the bug
 
-- Packages that publish their bin **with** `+x` (e.g. `typescript`'s `tsc`, `eslint`) ship a
-  `0o755` file -> pnpm stores it as a CAFS *exec* blob -> always runnable. **Immune.**
-- Packages that publish their bin **without** `+x` (e.g. `lage`, `rumdl`, `storywright`,
-  `prettier`) ship a `0o644` file -> pnpm stores a *non-exec* blob -> the only thing that adds
-  `+x` is `linkBin -> ensureExecutable -> bin-links.fixBin`'s `chmod(source, 0o755)`. On Linux
-  ext4 the store bin **hardlinks** that `0o644` CAFS blob (`nlink=2`), and under the global
-  virtual store that `chmod` is **never applied** (a `linkBin` fast-path early-returns when the
-  `.bin` symlink already points at the target), so the bin stays `0o644`. **Affected.**
+`linkBin` (in `@pnpm/bins.linker`) has a fast-path at the top:
 
-On **macOS/Windows** pnpm imports via **reflink/copy** (a fresh inode), and the bug does not
-occur -- which is why this only reproduces on Linux (and only with a *cold* store; see below).
-
-Full analysis: `office-bohemia/scripts/pnpm-migration/logs/gvs/bin-shim-race-investigation.md`.
-
-## Repro
-
-```bash
-./repro.sh             # wipes the repo-local store + node_modules, installs, checks bins
+```ts
+// Skip if the existing bin already references the correct target.
+const stat = await fs.lstat(externalBinPath)
+if (stat.isSymbolicLink()) {
+  const target = await fs.readlink(externalBinPath)
+  if (target === cmd.path || path.resolve(binsDir, target) === path.resolve(cmd.path)) {
+    return   // <-- returns BEFORE ensureExecutable()/fixBin
+  }
+}
 ```
 
-or manually:
+It returns **before** `ensureExecutable()` (which calls `bin-links`' `fixBin` to
+`chmod(0o755)`). So if `node_modules/.bin/<name>` already exists pointing at the right
+target, **and** that target (the package's bin file in the global virtual store) is
+**not executable**, `pnpm install` never makes it executable — and exits successfully.
+
+Both conditions occur naturally with the global virtual store on Linux + incremental/cached installs:
+
+- **The store bin is `0o644`.** `pnpm fetch` (used to pre-seed the store in CI / VHD
+  images) populates the store **without linking or chmod-ing bins**, so store bin files
+  sit at their published mode. Many popular packages publish their bin at `0o644`
+  (`lage`, `rumdl`, `storywright`, `prettier`, …); only `fixBin` ever makes them `+x`.
+  Packages that publish their bin `0o755` (`typescript`, `eslint`) are immune.
+- **`.bin/<name>` already exists.** CI does **incremental installs** and caches the pnpm
+  store and `node_modules` *independently*. A store cache saved at the `pnpm fetch`
+  (`0o644`) state, restored under a `node_modules` cache whose `.bin` symlinks already
+  exist, is exactly the early-return precondition.
+
+With the global virtual store, `.bin/<name>` is a **symlink** to the store bin, and the
+kernel execs the **target** — so the target's missing `+x` is what causes
+`Permission denied`. (Without `preferSymlinkedExecutables`, pnpm writes a cmd-shim
+*script* that runs the target via `node`, needing no `+x`, which hides the bug.)
+
+## Reproduce it (any host with Docker)
 
 ```bash
-rm -rf .pnpm node_modules     # guarantee a COLD store (see below)
-pnpm install
-./check-bins.sh        # follows each .bin symlink to its TARGET and checks the exec bit
+./docker-repro.sh
 ```
 
-`check-bins.sh` resolves the symlink target (not the link itself -- `ls -l node_modules/.bin`
-is misleading because the link is always `lrwxrwxrwx`) and fails if any target lacks `+x`.
+Docker runs a Linux container (overlayfs, hard-linked store — no reflink), pinned to
+Node 24 + pnpm 11.7.0, and runs the 3 steps below. Expected tail:
 
-To loop many cold installs:
-
-```bash
-./test-install.sh 50   # 50 iterations, repo-local store wiped before each
+```
+FAIL: 5 bin(s) not executable — bug reproduced
+>>> 'lage' failed with exit 126 — the 'sh: 1: lage: Permission denied' CI failure <<<
 ```
 
-## Configuration & isolation (`pnpm-workspace.yaml`)
+### The 3 steps (`repro.sh`, run on Linux)
 
-> In pnpm 11, **only auth/registry settings are read from `.npmrc`** — everything below
-> **must** live in `pnpm-workspace.yaml` (this is why a `.npmrc` with these keys is silently
-> ignored). See <https://pnpm.io/settings>.
+1. **Normal install** — `.bin/lage` is created fresh, so `ensureExecutable`/`fixBin`
+   runs and the store bin becomes `0o755`. (This is the build that saves the cached
+   `node_modules`.)
+2. **Restore a non-executable store cache** — reset the store bins to `0o644` while
+   leaving `node_modules/.bin` in place. This recreates what CI does when it restores an
+   independently-cached, `pnpm fetch`-seeded (`0o644`) store underneath a cached
+   `node_modules`.
+3. **Incremental install** — `linkBin` early-returns (the `.bin` symlink already points
+   at the target), `fixBin` never runs, and the bin stays `0o644` → `Permission denied`.
 
-| Setting | Why it's required |
+`check-bins.sh` follows each `.bin` symlink to its **target** and checks the exec bit
+(`ls -l node_modules/.bin` is misleading — a symlink's own mode is always `lrwxrwxrwx`).
+
+## Why it does NOT reproduce on macOS/Windows or with a cold store
+
+- **macOS/Windows**: pnpm imports via reflink/copy (fresh inode); the store/.bin
+  executable-bit relationship differs and these hosts don't hit the early-return + `0o644`
+  combination the same way. Use the Docker repro.
+- **A truly cold store** (fresh `node_modules`, no cache): `.bin/<name>` doesn't exist
+  yet, so the early-return doesn't fire, `fixBin` runs, and bins come out `0o755`. The
+  bug needs the **incremental / cached** state, not a cold one. (This is why earlier
+  "cold store" repro attempts failed.)
+
+## Config (`pnpm-workspace.yaml`)
+
+> In pnpm 11, only auth/registry come from `.npmrc`; everything else must be in
+> `pnpm-workspace.yaml` (<https://pnpm.io/settings>).
+
+| Setting | Why |
 | --- | --- |
-| `enableGlobalVirtualStore: true` | The bug only exists in the GVS layout. **Must be explicit** — pnpm auto-disables it when it detects CI. |
-| `preferSymlinkedExecutables: true` | Makes `.bin/<name>` a **symlink** to the store bin source, so the target's `+x` is what the shell needs. Without it pnpm writes a cmd-shim *script* that runs the target via `node` (no `+x` needed) and the bug is hidden. Do **not** use `nodeLinker: hoisted` — it bypasses GVS entirely. |
-| `packageImportMethod: hardlink` | The bug needs the store bin source to share the `0o644` CAFS inode. Forces hardlink even on CoW filesystems (Btrfs/XFS/APFS) where `auto` would reflink into a fresh inode and hide it. |
-| `storeDir/cacheDir/stateDir: .pnpm/...` | Redirects **all** pnpm on-disk state into the repo-local, gitignored `.pnpm/`. `rm -rf .pnpm node_modules` then gives a **guaranteed cold store, isolated** from every other pnpm cache on the machine. The GVS virtual store is `<storeDir>/links`, so this captures it too. Keeping the store in-repo also puts it on the **same filesystem** as `node_modules`, which is required for hardlink import (a cross-disk store silently downgrades to copy). |
-
-### Why the store must be COLD
-
-Once `fixBin` (or the workaround) flips a bin's shared CAFS inode to `0o755`, the store keeps
-`0o755`, so a warm store hides the bug. Wiping `.pnpm/` before each install guarantees cold.
-(This is also why a warm CI cache -- e.g. office build 50367605 -- passes while a colder one
-fails.)
-
-## Status
-
-- **Reproduces** on Linux ext4 with a cold store (Azure 1ES `ffx-1es-pool-centralus-*`).
-  Confirmed in office-bohemia builds where, with the postinstall chmod workaround disabled,
-  `lage` (build 50367603) and `rumdl` (build 50367604) failed with `Permission denied` while a
-  warmer-store build (50367605) passed.
-- **Does not reproduce** on macOS/Windows (reflink/copy import) or against a warm store.
+| `enableGlobalVirtualStore: true` | The bug only exists in the GVS symlink layout. Must be explicit — pnpm auto-disables it in CI. |
+| `preferSymlinkedExecutables: true` | Makes `.bin/<name>` a symlink to the store bin (so the target's `+x` matters). Without it the cmd-shim script hides the bug. Do **not** use `nodeLinker: hoisted` — it bypasses GVS. |
+| `packageImportMethod: hardlink` | The store bin shares the CAFS inode; forces hardlink even on CoW filesystems. |
+| `storeDir/cacheDir/stateDir: .pnpm/...` | Repo-local, gitignored pnpm state. `rm -rf .pnpm node_modules` = guaranteed clean, isolated start; in-repo store is same-filesystem (required for hardlink import). |
 
 ## Workaround
 
-A `postinstall` that walks `node_modules/.bin` and chmods any entry whose **target** lacks
-`+x` (using `fs.statSync` + `fs.chmodSync`, both of which follow the symlink). office-bohemia
-ships this as `ensureBinShimsExecutable()` in `common/scripts/postinstall.js`. Do **not** use
-`fs.lstatSync` -- that reads the symlink's own `0o777` mode and the check never fires.
+A `postinstall` that walks `node_modules/.bin` and chmods any entry whose **target**
+lacks `+x`, using `fs.statSync` + `fs.chmodSync` (both follow the symlink). office-bohemia
+ships this as `ensureBinShimsExecutable()` in `common/scripts/postinstall.js`. Do **not**
+use `fs.lstatSync` — it reads the symlink's own `0o777` mode and the check never fires.
+
+## Proper fix (upstream pnpm)
+
+Re-assert executability on `linkBin`'s early-return path: before returning, if the target
+lacks `+x`, run `ensureExecutable`. This keeps the early-return cheap for already-correct
+bins but never ships a non-runnable one. Alternatively, make the store-seeding path
+(`pnpm fetch`) chmod bins so the store is never left with `0o644` bins.
