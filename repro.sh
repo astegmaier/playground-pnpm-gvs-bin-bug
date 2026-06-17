@@ -47,12 +47,15 @@ rm -rf .pnpm node_modules
 pnpm install --no-frozen-lockfile >/dev/null 2>&1
 echo "   node_modules/.bin/lage target mode: $(stat -c '%a' "$(storebin lage)")  (executable)"
 
-echo "== Step 2: restore a non-executable store cache under the existing node_modules =="
-# pnpm fetch (used to pre-seed the store in CI / VHD images) leaves store bins at 0o644 —
-# it never links or chmods bins. CI caches the pnpm store and node_modules INDEPENDENTLY,
-# so a store cache saved at this 0o644 state can be restored underneath a node_modules
-# cache whose .bin symlinks already exist. Recreate that exact on-disk state: reset every
-# store bin to 0o644 while leaving node_modules/.bin untouched.
+echo "== Step 2: force the store bins non-executable (0o644) under the existing node_modules =="
+# NOTE: this step is a STAND-IN. It directly recreates the on-disk state that triggers the
+# bug — a 0o644 store bin while node_modules/.bin/<name> already points at it — WITHOUT yet
+# proving how CI organically reaches that state. (CI builds its VHD from `master`, which runs
+# `yarn install`, then PR builds run `pnpm install` with the global virtual store over it; the
+# exact step that leaves the store bin at 0o644 is still under investigation — see
+# office-bohemia/scripts/pnpm-migration/logs/gvs/bin-shim-race-investigation.md.)
+# Because the mechanism below (linkBin's early-return) is OS-agnostic, this repro fires on
+# macOS and Windows too, not just Linux.
 for b in node_modules/.bin/*; do chmod 644 "$(readlink -f "$b")" 2>/dev/null || true; done
 echo "   node_modules/.bin/lage target mode: $(stat -c '%a' "$(storebin lage)")  (NOT executable); .bin symlink still present"
 

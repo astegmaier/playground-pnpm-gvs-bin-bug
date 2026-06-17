@@ -1,3 +1,8 @@
+> **DRAFT — do not file yet.** The core mechanism below (linkBin's early-return skipping
+> `ensureExecutable`) is reproduced deterministically, but the *organic* trigger that leaves a
+> store bin at `0o644` while `.bin` already points at it (i.e. how CI reaches this state without
+> the manual `chmod` in the repro) is still under investigation. See the linked playground repo.
+
 ### Verify latest release
 
 - [x] I verified that the issue exists in the latest pnpm release
@@ -47,9 +52,9 @@ packageImportMethod: hardlink
 #    store bin becomes 0o755. (Represents the build that saves the cached node_modules.)
 pnpm install
 
-# 2. Reset the store bins to 0o644 while leaving node_modules/.bin in place. This is the
-#    on-disk state CI produces when it restores an independently-cached pnpm store that was
-#    seeded by `pnpm fetch` (which leaves bins 0o644) underneath a cached node_modules:
+# 2. Force the store bins to 0o644 while leaving node_modules/.bin in place. This directly
+#    creates the trigger state. (How CI reaches it organically is still under investigation —
+#    the repo builds its VHD from a yarn-based `master` then runs pnpm install with GVS over it.)
 for b in node_modules/.bin/*; do chmod 644 "$(readlink -f "$b")"; done
 
 # 3. Incremental install: linkBin early-returns (the .bin symlink already points at the
@@ -94,16 +99,16 @@ re-asserts the executable bit. If the target — the package's bin file in the g
 store — is non-executable at that moment, it stays non-executable, and the install still
 succeeds.
 
-Both conditions arise naturally with the global virtual store on Linux:
+The bug needs two conditions to coincide:
 
-1. **The store bin is `0o644`.** `pnpm fetch` (used to pre-seed stores in CI/VHD images)
-   populates the store **without** linking or chmod-ing bins. Packages that publish their bin
-   at `0o644` (`lage`, `rumdl`, `storywright`, `prettier`, …) rely entirely on `fixBin` for
-   `+x`; packages published `0o755` (`typescript`, `eslint`) are immune.
-2. **`.bin/<name>` already exists.** CI does incremental installs and caches the pnpm store
-   and `node_modules` independently. Restoring a `pnpm fetch`-seeded (`0o644`) store cache
-   under a `node_modules` cache whose `.bin` symlinks already exist is exactly the early-return
-   precondition.
+1. **The store bin is `0o644`.** Packages that publish their bin at `0o644` (`lage`, `rumdl`,
+   `storywright`, `prettier`, …) rely entirely on `fixBin` for `+x`; packages published `0o755`
+   (`typescript`, `eslint`) are immune. *(The exact step by which a store bin ends up `0o644`
+   while `.bin` already points at it on CI is still being pinned down — the repro forces it with
+   `chmod`. The environment is a yarn→pnpm migration: the CI VHD is built from a `yarn install`
+   on `master`, and PR builds then run `pnpm install` with the global virtual store over it.)*
+2. **`.bin/<name>` already exists** pointing at that store bin, so `linkBin` early-returns. This
+   is the incremental/cached state where `node_modules` persists across installs.
 
 Under the global virtual store, `.bin/<name>` is a **symlink** to the store bin, so the kernel
 execs the **target**; the target's missing `+x` is what produces `Permission denied`. (Without
@@ -112,15 +117,14 @@ needing no `+x`, which hides the bug.)
 
 This does **not** reproduce on a cold store (fresh `node_modules`): `.bin/<name>` doesn't exist
 yet, the early-return doesn't fire, `fixBin` runs, and bins come out `0o755`. It needs the
-incremental/cached state. It also does not reproduce on macOS/Windows (reflink/copy import) —
-hence the Docker-based repro.
+incremental state where `.bin/<name>` already exists. The mechanism itself is OS-agnostic (the
+repro's `chmod` step reproduces it on macOS, Linux, and WSL alike).
 
 ### Expected Behavior
 
 Every linked bin is executable after `pnpm install`, regardless of the store bin's current mode
 or whether `.bin/<name>` already exists. The fix is to re-assert executability on the
-early-return path (run `ensureExecutable` when the target lacks `+x` before returning), or to
-ensure the store-seeding path (`pnpm fetch`) leaves bins executable.
+early-return path: run `ensureExecutable` when the target lacks `+x` before returning.
 
 ### Which Node.js version are you using?
 

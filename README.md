@@ -30,17 +30,16 @@ It returns **before** `ensureExecutable()` (which calls `bin-links`' `fixBin` to
 target, **and** that target (the package's bin file in the global virtual store) is
 **not executable**, `pnpm install` never makes it executable — and exits successfully.
 
-Both conditions occur naturally with the global virtual store on Linux + incremental/cached installs:
+The two conditions the bug needs:
 
-- **The store bin is `0o644`.** `pnpm fetch` (used to pre-seed the store in CI / VHD
-  images) populates the store **without linking or chmod-ing bins**, so store bin files
-  sit at their published mode. Many popular packages publish their bin at `0o644`
+- **The store bin is `0o644`.** Many popular packages publish their bin at `0o644`
   (`lage`, `rumdl`, `storywright`, `prettier`, …); only `fixBin` ever makes them `+x`.
-  Packages that publish their bin `0o755` (`typescript`, `eslint`) are immune.
-- **`.bin/<name>` already exists.** CI does **incremental installs** and caches the pnpm
-  store and `node_modules` *independently*. A store cache saved at the `pnpm fetch`
-  (`0o644`) state, restored under a `node_modules` cache whose `.bin` symlinks already
-  exist, is exactly the early-return precondition.
+  Packages that publish their bin `0o755` (`typescript`, `eslint`) are immune. *(How a store
+  bin ends up `0o644` while `.bin` already points at it on CI is still under investigation —
+  `repro.sh` creates this state with an explicit `chmod`; see the status note below.)*
+- **`.bin/<name>` already exists** pointing at that store bin — so `linkBin` takes the
+  early-return and never runs `ensureExecutable`. This happens with incremental/cached installs
+  where `node_modules` persists across runs.
 
 With the global virtual store, `.bin/<name>` is a **symlink** to the store bin, and the
 kernel execs the **target** — so the target's missing `+x` is what causes
@@ -56,38 +55,29 @@ FAIL: 5 bin(s) not executable — bug reproduced
 >>> 'prettier' failed with exit 126 — the 'sh: 1: <bin>: Permission denied' CI failure <<<
 ```
 
-### Option A — WSL / native Linux (no Docker)
+### Option A — native (macOS, Linux, or WSL; no Docker)
 
-WSL is Linux (ext4: hard links, no reflink), so the bug reproduces natively. From a
-**WSL Ubuntu** shell:
+`repro.sh` runs on any OS — its Step 2 forces the trigger state directly, so the bug fires on
+macOS too, not just Linux. From a shell in the repo:
 
 ```bash
-# 0. One-time: make sure Node + corepack are available (provides pnpm automatically).
-#    If `node --version` fails:  sudo apt-get update && sudo apt-get install -y nodejs npm
-sudo corepack enable        # lets the repo use its pinned pnpm@11.7.0
+# One-time: make sure Node + corepack are available (corepack provides the pinned pnpm@11.7.0).
+corepack enable     # on WSL/Linux you may need: sudo corepack enable
 
-# 1. Put the repo on the WSL Linux filesystem — NOT on /mnt/c (a Windows drive).
-#    /mnt/c is drvfs and will NOT reproduce the bug. Your home dir (~) is correct.
-cd ~
-git clone <this-repo> playground-pnpm-gvs-bin-bug
-cd playground-pnpm-gvs-bin-bug
-
-# 2. Run it.
+# In WSL specifically: put the repo on the Linux filesystem (~), NOT on /mnt/c (a Windows
+# drive). repro.sh refuses to run from /mnt/* and tells you how to move it.
 ./repro.sh
 ```
 
-`repro.sh` refuses to run from `/mnt/*` and tells you how to move it, so you can't
-accidentally test on the wrong filesystem (the #1 reason a WSL repro "doesn't work").
-
-### Option B — any host with Docker (macOS / Windows / Linux)
+### Option B — Docker (clean isolated Linux matching CI)
 
 ```bash
 ./docker-repro.sh
 ```
 
-This builds a Linux image (overlayfs, hard-linked store — no reflink), pinned to
-Node 24 + pnpm 11.7.0, and runs `repro.sh` inside it. Use this on macOS/Windows, where a
-native run will **not** reproduce (pnpm reflink-copies into fresh inodes there).
+This builds a Linux image (overlayfs, hard-linked store), pinned to Node 24 + pnpm 11.7.0, and
+runs `repro.sh` inside it. Use it when you want a disposable environment that matches CI exactly
+(rather than mutating a store on your host).
 
 ### The 3 steps (`repro.sh`)
 
@@ -104,16 +94,23 @@ native run will **not** reproduce (pnpm reflink-copies into fresh inodes there).
 `check-bins.sh` follows each `.bin` symlink to its **target** and checks the exec bit
 (`ls -l node_modules/.bin` is misleading — a symlink's own mode is always `lrwxrwxrwx`).
 
-## Why it does NOT reproduce on macOS/Windows or with a cold store
+## Where the bug does and doesn't appear
 
-- **macOS/Windows (native)**: pnpm imports via reflink/copy (fresh inode); the store/.bin
-  executable-bit relationship differs and these hosts don't hit the early-return + `0o644`
-  combination the same way. Use Option B (Docker) — or Option A inside **WSL**, which is
-  real Linux.
-- **A truly cold store** (fresh `node_modules`, no cache): `.bin/<name>` doesn't exist
-  yet, so the early-return doesn't fire, `fixBin` runs, and bins come out `0o755`. The
-  bug needs the **incremental / cached** state, not a cold one. (This is why earlier
-  "cold store" repro attempts failed.)
+- **Any OS (macOS/Windows/Linux/WSL)** reproduces `repro.sh`, because the mechanism
+  (`linkBin`'s early-return skipping `ensureExecutable`) is OS- and filesystem-agnostic once
+  the trigger state exists. Step 2 of `repro.sh` creates that state directly with `chmod`, so
+  it does not depend on reflink-vs-hardlink import differences.
+- **A truly cold store** (fresh `node_modules`, nothing cached): does **not** reproduce —
+  `.bin/<name>` doesn't exist yet, so the early-return doesn't fire, `fixBin` runs, and bins
+  come out `0o755`. The bug needs `.bin/<name>` to **already exist** pointing at a store bin
+  that is **`0o644`**.
+
+> **Status of the CI root cause:** the `0o644` store-bin precondition is reproduced here with
+> an explicit `chmod` (Step 2). How CI reaches that state organically is **still under
+> investigation** — see the log referenced above. CI builds its VHD from `master` (which runs
+> `yarn install`), then PR builds run `pnpm install` with the global virtual store over the
+> resulting `node_modules`; the exact step that leaves a store bin at `0o644` while `.bin`
+> already points at it has not yet been reproduced without the manual `chmod`.
 
 ## Config (`pnpm-workspace.yaml`)
 
