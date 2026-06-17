@@ -70,8 +70,12 @@ $ lage --version
 sh: 1: lage: Permission denied      # exit code 126
 ```
 
-Which bins are affected varies run-to-run (it is a subset of the `0o644`-published bins);
-sometimes none are, depending on store warmth and install timing.
+On a **cold** store this is **deterministic**: *every* `0o644`-published bin is affected, on
+every install. (A diagnostic build that stat'd the symlink targets showed all five candidates
+at `targetMode=644`/`666` with `nlink=2` — i.e. the bin source is a hardlink to the non-exec
+CAFS blob, and `fixBin`'s `chmod(0o755)` was never applied; if it had run the mode would be
+`755` regardless of umask.) It only *looks* intermittent across CI runs because a warm store
+cache carries a previously-fixed `0o755` forward.
 
 ### Describe the Bug
 
@@ -89,26 +93,32 @@ A package's bin file gets its executable bit from one of two places:
    `prettier`, ...) depend **entirely** on this step.
 
 On Linux ext4, reflinks are unsupported, so `packageImportMethod` falls back to **hardlink**:
-the store bin source shares its inode with the CAFS `0o644` blob. `fixBin` must flip that
-shared inode to `0o755`. Under the concurrency of a real install this does not reliably take
-effect, and the bin is left at `0o644` — so executing the `.bin` symlink yields
-`Permission denied` (exit 126).
+the store bin source shares its inode with the CAFS `0o644` blob (`nlink=2`). For these bins
+`fixBin`'s `chmod(0o755)` is **never applied**, so the bin is left at `0o644` — and executing
+the `.bin` symlink yields `Permission denied` (exit 126).
 
 The defining symptoms:
 
 - **Only bins published without `+x` are ever affected** (confirmed by inspecting tarball
   modes: affected bins are `-rw-r--r--`, immune bins are `-rwxr-xr-x`).
-- **Cold store only.** Once `fixBin` flips the shared CAFS inode to `0o755`, the global store
-  keeps it; a warm store hides the bug.
+- **Deterministic on a cold store** — *all* `0o644`-published bins, every install. A diagnostic
+  build that stat'd the symlink targets reported `targetMode=644`/`666` (the umask default for
+  a CAFS non-exec blob) with `nlink=2` for every candidate; a successful `fixBin` chmod would
+  have produced `755` regardless of umask, proving the chmod never ran.
+- **Warm store hides it.** Once the shared CAFS inode is flipped to `0o755` (by an earlier
+  install's `fixBin` or workaround), the global store keeps it, so later runs see fewer/zero
+  broken bins — which is what makes it *look* like a race across CI builds.
 - **Linux only.** macOS/Windows import via reflink/copy (a fresh inode, copy-on-write), so the
-  store bin never shares the `0o644` CAFS inode and `fixBin` always succeeds. Even forcing
-  `package-import-method=hardlink` on macOS yields a fresh inode (`nlink=1`, `0o755`).
+  store bin never shares the `0o644` CAFS inode. Even forcing `package-import-method=hardlink`
+  on macOS yields a fresh inode (`nlink=1`) and the chmod sticks, so it cannot reproduce there.
 
-Likely-relevant code in `@pnpm/bins.linker` (`bins/linker/src/index.ts`): the
-`preferSymlinkedExecutables` branch does `symlinkDir(cmd.path, externalBinPath)` then
-`ensureExecutable(cmd.path, 0o755)`, but swallows `ENOENT`/`EISDIR`; and an earlier
-fast-path returns before `ensureExecutable` when `.bin/<name>` already points at `cmd.path`.
-Either path can leave a `0o644`-published bin non-executable if `fixBin` is skipped or raced.
+Likely-relevant code in `@pnpm/bins.linker` (`bins/linker/src/index.ts`): `linkBin` has a
+fast-path at the top that returns **before** `ensureExecutable` when `node_modules/.bin/<name>`
+already exists as a symlink pointing at `cmd.path` ("Skip if the existing bin already
+references the correct target"). Under the global virtual store the `.bin` symlink is
+materialized by store population before any `fixBin` pass, so every subsequent `linkBin`
+early-returns and the `chmod(0o755)` on a `0o644`-published bin never runs. (The
+`preferSymlinkedExecutables` branch that *would* chmod is never reached.)
 
 ### Expected Behavior
 

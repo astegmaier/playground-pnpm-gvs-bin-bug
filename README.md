@@ -20,9 +20,9 @@ mode is always `lrwxrwxrwx`, so the thing that must be executable is the **targe
 - Packages that publish their bin **without** `+x` (e.g. `lage`, `rumdl`, `storywright`,
   `prettier`) ship a `0o644` file -> pnpm stores a *non-exec* blob -> the only thing that adds
   `+x` is `linkBin -> ensureExecutable -> bin-links.fixBin`'s `chmod(source, 0o755)`. On Linux
-  ext4 the store bin **hardlinks** that `0o644` CAFS blob (shared inode), and under the
-  install's concurrency that `chmod` is sometimes not applied, leaving the bin at `0o644`.
-  **Affected.**
+  ext4 the store bin **hardlinks** that `0o644` CAFS blob (`nlink=2`), and under the global
+  virtual store that `chmod` is **never applied** (a `linkBin` fast-path early-returns when the
+  `.bin` symlink already points at the target), so the bin stays `0o644`. **Affected.**
 
 On **macOS/Windows** pnpm imports via **reflink/copy** (a fresh inode), and the bug does not
 occur -- which is why this only reproduces on Linux (and only with a *cold* store; see below).
