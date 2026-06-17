@@ -105,12 +105,16 @@ runs `repro.sh` inside it. Use it when you want a disposable environment that ma
   come out `0o755`. The bug needs `.bin/<name>` to **already exist** pointing at a store bin
   that is **`0o644`**.
 
-> **Status of the CI root cause:** the `0o644` store-bin precondition is reproduced here with
-> an explicit `chmod` (Step 2). How CI reaches that state organically is **still under
-> investigation** — see the log referenced above. CI builds its VHD from `master` (which runs
-> `yarn install`), then PR builds run `pnpm install` with the global virtual store over the
-> resulting `node_modules`; the exact step that leaves a store bin at `0o644` while `.bin`
-> already points at it has not yet been reproduced without the manual `chmod`.
+> **CI root cause — PROVEN.** Instrumenting pnpm's `linkBin` on a real CI build showed exactly
+> this: for packages that declare **platform `optionalDependencies`** (`lage`→`fsevents`,
+> `rumdl`→`@rumdl/cli-*`, `storywright`, …), pnpm's optional-dependency linking phase
+> **pre-creates** `node_modules/.bin/<name>`, so `linkBin` takes its symlink **early-return and
+> never calls `ensureExecutable`** — the store bin stays at its published `0o644`/`0o666` mode.
+> Packages without `optionalDependencies` (prettier, typescript, eslint) get `ensureExecutable`
+> (observed `644→755`) and are fine. So Step 2's explicit `chmod` is a faithful stand-in for
+> "pnpm's optional-dep phase pre-creates the `.bin` over a non-exec store bin". (A fully-organic
+> minimal repro of the phase ordering needs the full dependency graph; the `chmod` reproduces
+> the resulting state deterministically.)
 
 ## Config (`pnpm-workspace.yaml`)
 

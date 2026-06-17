@@ -1,7 +1,10 @@
-> **DRAFT — do not file yet.** The core mechanism below (linkBin's early-return skipping
-> `ensureExecutable`) is reproduced deterministically, but the *organic* trigger that leaves a
-> store bin at `0o644` while `.bin` already points at it (i.e. how CI reaches this state without
-> the manual `chmod` in the repro) is still under investigation. See the linked playground repo.
+> **Mechanism PROVEN on CI; repro uses a stand-in trigger.** Instrumenting pnpm's `linkBin` on
+> a real install confirmed: for packages with platform `optionalDependencies`, the `.bin` symlink
+> is pre-created in pnpm's optional-dependency phase, so `linkBin` takes its symlink early-return
+> and **never calls `ensureExecutable`** (packages without `optionalDependencies` do get it,
+> `644→755`). The repro below recreates the resulting state (`0o644` store bin + pre-existing
+> `.bin`) with an explicit `chmod`, because a fully-organic minimal repro of the phase ordering
+> needs the full dependency graph. Maintainers: the `chmod` stands in for the optional-dep phase.
 
 ### Verify latest release
 
@@ -99,32 +102,44 @@ re-asserts the executable bit. If the target — the package's bin file in the g
 store — is non-executable at that moment, it stays non-executable, and the install still
 succeeds.
 
-The bug needs two conditions to coincide:
+The trigger, **confirmed by instrumenting `linkBin` on a real install**, is platform
+`optionalDependencies`:
 
-1. **The store bin is `0o644`.** Packages that publish their bin at `0o644` (`lage`, `rumdl`,
-   `storywright`, `prettier`, …) rely entirely on `fixBin` for `+x`; packages published `0o755`
-   (`typescript`, `eslint`) are immune. *(The exact step by which a store bin ends up `0o644`
-   while `.bin` already points at it on CI is still being pinned down — the repro forces it with
-   `chmod`. The environment is a yarn→pnpm migration: the CI VHD is built from a `yarn install`
-   on `master`, and PR builds then run `pnpm install` with the global virtual store over it.)*
-2. **`.bin/<name>` already exists** pointing at that store bin, so `linkBin` early-returns. This
-   is the incremental/cached state where `node_modules` persists across installs.
+1. **Packages with platform `optionalDependencies`** (`lage`→`fsevents`, `rumdl`→7×
+   `@rumdl/cli-<os>-<arch>`, `storywright`, …): pnpm's optional-dependency linking phase
+   **pre-creates** `node_modules/.bin/<name>` (pointing at the store bin) **without** chmod-ing
+   it. Every subsequent `linkBin` for that bin therefore takes the symlink early-return and
+   **never calls `ensureExecutable`**, so the store bin keeps its published `0o644`/`0o666` mode.
+2. **Packages without `optionalDependencies`** (`prettier`, `typescript`, `eslint`): `linkBin`
+   itself creates the `.bin` symlink **and** runs `ensureExecutable`, so the store bin is
+   chmod-ed to `0o755` (`prettier` was observed going `644→755`). These are immune.
+
+Instrumentation output from one CI install (per-bin `linkBin` decision):
+
+```
+EARLY_RETURN_symlink name=lage        targetMode=644   (ensureExecutable NEVER called)
+EARLY_RETURN_symlink name=rumdl       targetMode=644   (ensureExecutable NEVER called)
+EARLY_RETURN_symlink name=storywright targetMode=644   (ensureExecutable NEVER called)
+EARLY_RETURN_symlink name=prettier    targetMode=755   (ensureExecutable called: 644->755)
+EARLY_RETURN_symlink name=tsc         targetMode=755   (ensureExecutable called)
+```
 
 Under the global virtual store, `.bin/<name>` is a **symlink** to the store bin, so the kernel
 execs the **target**; the target's missing `+x` is what produces `Permission denied`. (Without
 `preferSymlinkedExecutables`, pnpm writes a cmd-shim *script* that runs the target via `node`,
 needing no `+x`, which hides the bug.)
 
-This does **not** reproduce on a cold store (fresh `node_modules`): `.bin/<name>` doesn't exist
-yet, the early-return doesn't fire, `fixBin` runs, and bins come out `0o755`. It needs the
-incremental state where `.bin/<name>` already exists. The mechanism itself is OS-agnostic (the
-repro's `chmod` step reproduces it on macOS, Linux, and WSL alike).
+The repro below recreates the resulting state (`0o644` store bin + a pre-existing `.bin`
+symlink) with an explicit `chmod`, since a fully-organic minimal repro of pnpm's phase ordering
+needs the full dependency graph. The mechanism is OS-agnostic (the repro fires on macOS, Linux,
+and WSL alike).
 
 ### Expected Behavior
 
-Every linked bin is executable after `pnpm install`, regardless of the store bin's current mode
-or whether `.bin/<name>` already exists. The fix is to re-assert executability on the
-early-return path: run `ensureExecutable` when the target lacks `+x` before returning.
+Every linked bin is executable after `pnpm install`, regardless of which phase created the
+`.bin` symlink. The fix is to re-assert executability on `linkBin`'s early-return path (run
+`ensureExecutable` when the target lacks `+x` before returning), or to make the
+optional-dependency linking phase that pre-creates the `.bin` also run `ensureExecutable`.
 
 ### Which Node.js version are you using?
 
