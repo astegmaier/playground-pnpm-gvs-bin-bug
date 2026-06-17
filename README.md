@@ -47,21 +47,49 @@ kernel execs the **target** — so the target's missing `+x` is what causes
 `Permission denied`. (Without `preferSymlinkedExecutables`, pnpm writes a cmd-shim
 *script* that runs the target via `node`, needing no `+x`, which hides the bug.)
 
-## Reproduce it (any host with Docker)
+## Reproduce it
+
+Both paths run the same `repro.sh` and print this tail when the bug reproduces:
+
+```
+FAIL: 5 bin(s) not executable — bug reproduced
+>>> 'prettier' failed with exit 126 — the 'sh: 1: <bin>: Permission denied' CI failure <<<
+```
+
+### Option A — WSL / native Linux (no Docker)
+
+WSL is Linux (ext4: hard links, no reflink), so the bug reproduces natively. From a
+**WSL Ubuntu** shell:
+
+```bash
+# 0. One-time: make sure Node + corepack are available (provides pnpm automatically).
+#    If `node --version` fails:  sudo apt-get update && sudo apt-get install -y nodejs npm
+sudo corepack enable        # lets the repo use its pinned pnpm@11.7.0
+
+# 1. Put the repo on the WSL Linux filesystem — NOT on /mnt/c (a Windows drive).
+#    /mnt/c is drvfs and will NOT reproduce the bug. Your home dir (~) is correct.
+cd ~
+git clone <this-repo> playground-pnpm-gvs-bin-bug
+cd playground-pnpm-gvs-bin-bug
+
+# 2. Run it.
+./repro.sh
+```
+
+`repro.sh` refuses to run from `/mnt/*` and tells you how to move it, so you can't
+accidentally test on the wrong filesystem (the #1 reason a WSL repro "doesn't work").
+
+### Option B — any host with Docker (macOS / Windows / Linux)
 
 ```bash
 ./docker-repro.sh
 ```
 
-Docker runs a Linux container (overlayfs, hard-linked store — no reflink), pinned to
-Node 24 + pnpm 11.7.0, and runs the 3 steps below. Expected tail:
+This builds a Linux image (overlayfs, hard-linked store — no reflink), pinned to
+Node 24 + pnpm 11.7.0, and runs `repro.sh` inside it. Use this on macOS/Windows, where a
+native run will **not** reproduce (pnpm reflink-copies into fresh inodes there).
 
-```
-FAIL: 5 bin(s) not executable — bug reproduced
->>> 'lage' failed with exit 126 — the 'sh: 1: lage: Permission denied' CI failure <<<
-```
-
-### The 3 steps (`repro.sh`, run on Linux)
+### The 3 steps (`repro.sh`)
 
 1. **Normal install** — `.bin/lage` is created fresh, so `ensureExecutable`/`fixBin`
    runs and the store bin becomes `0o755`. (This is the build that saves the cached
@@ -78,9 +106,10 @@ FAIL: 5 bin(s) not executable — bug reproduced
 
 ## Why it does NOT reproduce on macOS/Windows or with a cold store
 
-- **macOS/Windows**: pnpm imports via reflink/copy (fresh inode); the store/.bin
+- **macOS/Windows (native)**: pnpm imports via reflink/copy (fresh inode); the store/.bin
   executable-bit relationship differs and these hosts don't hit the early-return + `0o644`
-  combination the same way. Use the Docker repro.
+  combination the same way. Use Option B (Docker) — or Option A inside **WSL**, which is
+  real Linux.
 - **A truly cold store** (fresh `node_modules`, no cache): `.bin/<name>` doesn't exist
   yet, so the early-return doesn't fire, `fixBin` runs, and bins come out `0o755`. The
   bug needs the **incremental / cached** state, not a cold one. (This is why earlier
