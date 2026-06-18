@@ -19,21 +19,24 @@ preferSymlinkedExecutables: true
 #    (pnpm-workspace.yaml: publicHoistPattern: ['@types/*']). It makes pnpm link the ROOT
 #    project's bins through `linkBinsOfImporter` (deps-restorer), whose `cmd.path` is the
 #    node_modules-route path (<repo>/node_modules/<pkg>/<bin>). That is exactly what the
-#    persisted .bin/<name> symlink (../<pkg>/<bin>) resolves to, so linkBin's early-return
-#    comparison — which uses a LEXICAL path.resolve, not realpath — MATCHES and returns
-#    before ensureExecutable. WITHOUT publicHoistPattern, pnpm takes the other branch
+#    persisted yarn .bin/<name> symlink (../<pkg>/<bin>) resolves to, so linkBin's
+#    early-return comparison — which uses a LEXICAL path.resolve, not realpath — MATCHES and
+#    returns before ensureExecutable. WITHOUT publicHoistPattern, pnpm takes the other branch
 #    (`linkBinsOfPackages`) whose cmd.path is the store-direct path; it does NOT match the
 #    .bin shim, so linkBin re-links and chmods to 0o755, hiding the bug.
 publicHoistPattern:
   - '@types/*'
 
-# 2c. Don't prompt before pnpm fetch clears node_modules (the repro runs non-interactively).
-confirmModulesPurge: false
+# 2c. optimisticRepeatInstall: false (office-bohemia's value). With a yarn-baked node_modules
+#    and a cold pnpm store, this stops pnpm from optimistically short-circuiting; it verifies
+#    against the (cold) store and re-imports every package fresh (the CI `reused 0`), which is
+#    what produces the 0o644 store bins the early-return then leaves untouched.
+optimisticRepeatInstall: false
 
 # 3. Hardlink import. The bug needs the store bin source to share its inode with the
 #    0o644 CAFS blob. On Linux ext4 'auto' already falls back to hardlink, but force
 #    it so the repro also holds on CoW filesystems (Btrfs/XFS/APFS), where 'auto'
-#    would reflink into a fresh inode and hide the bug (this is why macOS never repros).
+#    would reflink into a fresh inode and hide the bug.
 packageImportMethod: hardlink
 
 # --- Cache isolation: redirect ALL pnpm on-disk state into a repo-local, gitignored

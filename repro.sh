@@ -1,105 +1,81 @@
 #!/usr/bin/env bash
-# Deterministic, ORGANIC reproduction of the pnpm global-virtual-store bin
-# executable-bit bug. No manual `chmod` anywhere — the non-executable (0o644)
-# store bin is produced by a real `pnpm fetch`, exactly as a cold CI store is.
+# Faithful reproduction of the office-bohemia pnpm global-virtual-store bin
+# executable-bit bug — modeled exactly on what the remote PR build does.
 #
-# Reproduces on Linux, WSL (Ubuntu), Docker, AND macOS — the mechanism
-# (linkBin's lexical early-return) is OS-agnostic, and `packageImportMethod:
-# hardlink` (see pnpm-workspace.yaml) keeps the store bin sharing the 0o644
-# CAFS inode even on CoW filesystems (APFS/Btrfs/XFS).
+# In CI (azure/build-pipelines/pr-build.yaml):
+#   * The build agent's VHD is baked from `master`, which runs `yarn install`
+#     (nodeLinker: node-modules). So the agent starts with a YARN node_modules:
+#     real package dirs + .bin/<name> -> ../<pkg>/<bin> symlinks (executable).
+#   * The PR branch (ansteg/pnpm-gvs) checks out with a committed pnpm-lock.yaml
+#     and NO yarn.lock. node_modules is gitignored, so the yarn node_modules
+#     PERSISTS. There is NO pnpm store yet (yarn doesn't populate one) -> COLD.
+#   * `pnpm install --no-frozen-lockfile` then runs over the yarn node_modules with
+#     a cold global virtual store. It imports every bin fresh at its published
+#     0o644 mode, and for direct deps the pre-existing yarn .bin symlink lexically
+#     matches pnpm's cmd.path (because of publicHoistPattern), so linkBin
+#     early-returns and never chmods. lage/rumdl stay 0o644 -> Permission denied.
+#     typescript publishes its bins 0o755, so it is immune.
 #
-# See README.md / ISSUE.md for the full mechanism.
+# This script reproduces that exact sequence. No `pnpm fetch`, no manual `chmod`.
+# Reproduces on Linux, WSL, Docker, AND macOS (packageImportMethod: hardlink keeps
+# the store bin sharing the 0o644 CAFS inode even on CoW filesystems).
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# --- Prerequisite checks ---------------------------------------------------------------
-
-# WSL/Linux filesystem check. The repo MUST live on a native filesystem (ext4/apfs),
-# NOT a Windows drive mounted into WSL (/mnt/c/...), whose 9p/drvfs layer breaks the
-# hardlink import the bug relies on.
+# --- Prerequisites ---------------------------------------------------------------------
 case "$(pwd -P)" in
   /mnt/*)
-    echo "ERROR: This repo is on a Windows drive ($(pwd -P))." >&2
-    echo "       In WSL, move it to the Linux filesystem first, e.g.:" >&2
-    echo "         cp -r \"$(pwd -P)\" ~/playground-pnpm-gvs-bin-bug && cd ~/playground-pnpm-gvs-bin-bug" >&2
-    echo "       then re-run ./repro.sh from there." >&2
+    echo "ERROR: This repo is on a Windows drive ($(pwd -P)). In WSL, copy it to the Linux" >&2
+    echo "       filesystem (~) first, then re-run ./repro.sh from there." >&2
     exit 2 ;;
 esac
-
-# pnpm. Prefer the repo-pinned version (packageManager: pnpm@11.7.0) via corepack.
-if command -v corepack >/dev/null 2>&1; then
-  corepack enable >/dev/null 2>&1 || true
+if command -v corepack >/dev/null 2>&1; then corepack enable >/dev/null 2>&1 || true; fi
+PNPM="pnpm"; YARN="yarn"
+command -v corepack >/dev/null 2>&1 && { PNPM="corepack pnpm"; YARN="corepack yarn"; }
+if ! command -v corepack >/dev/null 2>&1 && ! command -v pnpm >/dev/null 2>&1; then
+  echo "ERROR: Node 18+ (with corepack) or pnpm is required." >&2; exit 2
 fi
-if ! command -v pnpm >/dev/null 2>&1; then
-  echo "ERROR: pnpm not found. Install Node 18+ (which includes corepack), then re-run." >&2
-  exit 2
-fi
-echo "Using pnpm $(pnpm --version) on $(uname -s)"
+echo "Using $($PNPM --version 2>/dev/null | sed 's/^/pnpm /') on $(uname -s)"
 echo
 
-# Resolve a bin's symlink target the same way the shell does (follow the link),
-# then read the TARGET's mode (a symlink's own mode is always rwx).
-storebin() { readlink -f "node_modules/.bin/$1" 2>/dev/null || true; }
-mode() { local t; t="$(storebin "$1")"; if [ -n "$t" ] && [ -e "$t" ]; then stat -c '%a' "$t" 2>/dev/null || stat -f '%Lp' "$t"; else echo MISS; fi; }
+mode() { local t; t="$(readlink -f "node_modules/.bin/$1" 2>/dev/null || true)"; if [ -n "$t" ] && [ -e "$t" ]; then stat -c '%a' "$t" 2>/dev/null || stat -f '%Lp' "$t"; else echo MISS; fi; }
 
-# Keep the committed package.json / lockfile pristine — restore them on exit.
+# Keep the committed package.json pristine — it is the pnpm (PR) state; we only flip
+# `packageManager` to yarn for the bake step and restore it afterward.
 cp package.json .package.json.orig
-[ -f pnpm-lock.yaml ] && cp pnpm-lock.yaml .pnpm-lock.yaml.orig || true
-cleanup() {
-  mv -f .package.json.orig package.json 2>/dev/null || true
-  [ -f .pnpm-lock.yaml.orig ] && mv -f .pnpm-lock.yaml.orig pnpm-lock.yaml 2>/dev/null || true
-  rm -rf .nm-cache
-}
-trap cleanup EXIT
+trap 'mv -f .package.json.orig package.json 2>/dev/null || true; rm -f .yarnrc.yml yarn.lock' EXIT
 
-# Master ("cached") dependency set — what node_modules is built from and cached.
-MASTER='{"name":"playground-pnpm-gvs-bin-bug","private":true,"packageManager":"pnpm@11.7.0","dependencies":{"lage":"2.15.9","rumdl":"0.2.4"}}'
-# PR dependency set — the master set PLUS one brand-new dependency (the PR diff).
-PR='{"name":"playground-pnpm-gvs-bin-bug","private":true,"packageManager":"pnpm@11.7.0","dependencies":{"lage":"2.15.9","rumdl":"0.2.4","prettier":"3.3.3"}}'
+# Clean slate (a fresh agent).
+rm -rf node_modules .pnpm yarn.lock .yarnrc.yml
 
-# --- The reproduction ------------------------------------------------------------------
+# --- Step 1: the VHD bake — `yarn install` (what office-bohemia's master VHD runs) -----
+echo "== Step 1: VHD bake — yarn install (master uses nodeLinker: node-modules) =="
+node -e 'const p=require("./package.json"); p.packageManager="yarn@4.12.0"; require("fs").writeFileSync("package.json", JSON.stringify(p,null,2)+"\n")'
+cat > .yarnrc.yml <<'YML'
+nodeLinker: node-modules
+nmMode: classic
+enableScripts: false
+npmRegistryServer: "https://registry.npmjs.org"
+YML
+$YARN install >/dev/null 2>&1
+echo "   yarn node_modules built: node_modules/lage is a $([ -L node_modules/lage ] && echo symlink || echo 'real dir'); .bin/lage -> $(readlink node_modules/.bin/lage) (mode $(mode lage), executable)"
 
-echo "== Step 1: the 'master' build — populates the node_modules that CI caches =="
-# A fresh install creates node_modules/.bin/<name>. Because .bin/<name> does not exist
-# yet, linkBin runs ensureExecutable -> bin-links fixBin -> chmod(0o755) on the store bin.
-# Everything is executable. (lage/rumdl declare platform optionalDependencies — fsevents,
-# @rumdl/cli-* — which is the office-bohemia signature, but it isn't what triggers the bug.)
-printf '%s\n' "$MASTER" > package.json
-rm -rf .pnpm node_modules pnpm-lock.yaml
-pnpm install --no-frozen-lockfile >/dev/null 2>&1
-echo "   lage=$(mode lage)  rumdl=$(mode rumdl)   (executable)"
-
+# --- Step 2: the PR build — `pnpm install` over yarn's node_modules, cold store ---------
 echo
-echo "== Step 2: model the CI cache topology — cached node_modules + a COLD store =="
-# CI caches node_modules and the pnpm store INDEPENDENTLY. A build can restore a warm
-# node_modules on top of a store cache that MISSED (cold). A cold store is repopulated by
-# fetching every package fresh — and a freshly fetched bin keeps its PUBLISHED 0o644 mode:
-# `pnpm fetch` writes the store bins but NEVER chmods them (only linkBin's ensureExecutable
-# does). This is the organic source of the 0o644 store bin — no `chmod` required.
-cp -a node_modules .nm-cache                 # the node_modules cache (survives across builds)
-rm -rf .pnpm/store .pnpm/cache node_modules   # the store cache MISSED -> cold
-CI=true pnpm fetch >/dev/null 2>&1            # repopulate the cold store at published 0o644
-rm -rf node_modules && mv .nm-cache node_modules   # restore the cached node_modules
-echo "   store lage bin mode after fetch: $(mode lage)  (NOT executable); .bin/lage symlink still present"
-
-echo
-echo "== Step 3: the PR build — pnpm install over (cached node_modules + cold 0o644 store) =="
-# The PR's package.json adds one new dependency (prettier) — the PR diff. The install runs.
-#  * lage/rumdl: their .bin symlink already exists and (because publicHoistPattern routes the
-#    root through linkBinsOfImporter) matches cmd.path lexically, so linkBin EARLY-RETURNS
-#    before ensureExecutable. fixBin never runs; the 0o644 store bin stays non-executable.
-#  * prettier: brand-new, no pre-existing .bin, so linkBin creates it AND runs ensureExecutable
-#    -> 0o755. The SAME install fixes the new bin but not the cached ones.
-printf '%s\n' "$PR" > package.json
-pnpm install --no-frozen-lockfile >/dev/null 2>&1
-echo "   lage=$(mode lage)  rumdl=$(mode rumdl)  (cached -> still NOT executable)"
-echo "   prettier=$(mode prettier)  (new in PR -> correctly executable)"
+echo "== Step 2: PR build — pnpm install over the yarn node_modules with a COLD store =="
+# Restore the PR state: pnpm package.json + the committed (up-to-date) pnpm-lock.yaml,
+# remove the yarn artifacts. node_modules (yarn's) persists. No pnpm store exists yet.
+rm -f .yarnrc.yml yarn.lock
+mv -f .package.json.orig package.json; cp package.json .package.json.orig
+$PNPM install --no-frozen-lockfile >/dev/null 2>&1
+echo "   lage=$(mode lage)  rumdl=$(mode rumdl)   (0o644 published, cached yarn .bin -> linkBin early-returns -> NOT executable)"
+echo "   tsc=$(mode tsc)   (typescript publishes its bin 0o755 -> immune)"
 
 echo
 echo "== Verdict =="
 ./check-bins.sh
 echo
-echo "== Running a cached bin the way CI does =="
+echo "== Running a bin the way CI does =="
 if node_modules/.bin/lage --help >/dev/null 2>&1; then
   echo "   lage ran OK (bug NOT reproduced on this host)"
 else
