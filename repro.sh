@@ -73,11 +73,16 @@ echo "   tsc=$(mode tsc)   (typescript publishes its bin 0o755 -> immune)"
 
 echo
 echo "== Verdict =="
-./check-bins.sh
+# Run the checker without letting `set -e` abort the script when it reports the bug,
+# so the executable demonstration below always runs and owns the final exit code.
+bins_ok=1
+./check-bins.sh || bins_ok=0
 echo
 echo "== Running a bin the way CI does =="
 if node_modules/.bin/lage --help >/dev/null 2>&1; then
   echo "   lage ran OK (bug NOT reproduced on this host)"
+  [ "$bins_ok" -eq 1 ] || { echo "   (but check-bins.sh flagged a non-executable bin — see above)"; exit 1; }
+  exit 0
 else
   code=$?
   echo "   >>> 'lage' failed with exit $code — the 'sh: 1: lage: Permission denied' CI failure <<<"
