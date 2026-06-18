@@ -37,24 +37,25 @@ storeDir: .pnpm/store
 #### Steps
 
 ```bash
-# 1. Bake a yarn node_modules (yarn 4, nodeLinker: node-modules). This yields real package
-#    dirs and .bin/<name> -> ../<pkg>/<bin> symlinks (executable). (Models the CI build
-#    agent's VHD, which is baked from a branch that runs `yarn install`.)
-#    package.json: { "packageManager": "yarn@4.12.0", "dependencies": { lage, rumdl, typescript } }
-yarn install
+# Reset: delete everything a previous run created.
+rm -rf .pnpm .yarn node_modules
 
-# 2. Switch to pnpm and install over the yarn node_modules with a COLD store. The PR branch
-#    has a committed pnpm-lock.yaml and no yarn.lock; node_modules persists; no pnpm store
-#    exists yet.
-rm -f .yarnrc.yml yarn.lock
-# package.json: { "packageManager": "pnpm@11.7.0", ...same deps... }  + committed pnpm-lock.yaml
-pnpm install --no-frozen-lockfile
+# 1. Bake a yarn node_modules (the .yarnrc.yml pins nodeLinker: node-modules, so yarn
+#    creates real package dirs + executable .bin/<name> -> ../<pkg>/<bin> symlinks).
+#    Models the CI agent's VHD, which is baked from a branch that runs `yarn install`.
+corepack yarn@4.12.0 install
+
+# 2. Install over that yarn node_modules with pnpm and a COLD global virtual store
+#    (the committed pnpm-lock.yaml is up to date; no pnpm store exists yet). This is
+#    the PR build's `pnpm install`.
+corepack pnpm@11.7.0 install
 
 # Result:
 stat -c '%a' "$(readlink -f node_modules/.bin/lage)"   # -> 644 (early-return, never chmod-ed)
 stat -c '%a' "$(readlink -f node_modules/.bin/tsc)"    # -> 755 (typescript publishes 0o755)
 node_modules/.bin/lage --help                          # -> sh: lage: Permission denied (exit 126)
 ```
+
 
 ### Actual behavior
 

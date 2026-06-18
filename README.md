@@ -91,19 +91,28 @@ store bin**, which this repro isolates with `lage`/`rumdl` (affected) and `types
 ## Reproduce it
 
 ```bash
-# Node 18+ provides corepack, which provisions yarn@4.12.0 (Step 1) and pnpm@11.7.0 (Step 2).
-corepack enable          # on WSL/Linux you may need: sudo corepack enable
+# Node 18+ ships corepack, which fetches the pinned yarn@4.12.0 and pnpm@11.7.0.
 ./repro.sh
 ```
 
-Expected tail:
+…or run the three steps yourself (exactly what `repro.sh` does, and what ISSUE.md lists):
+
+```bash
+rm -rf .pnpm .yarn node_modules     # reset
+corepack yarn@4.12.0 install        # Step 1: bake a yarn node_modules
+corepack pnpm@11.7.0 install        # Step 2: pnpm install over it, cold store
+node_modules/.bin/lage --help       # -> sh: lage: Permission denied
+```
+
+Expected tail of `./repro.sh`:
 
 ```
    lage=644  rumdl=644   (... NOT executable)
    tsc=755   (typescript publishes its bin 0o755 -> immune)
 ...
 FAIL: 3 bin(s) not executable — bug reproduced
-   >>> 'lage' failed with exit 126 — the 'sh: 1: lage: Permission denied' CI failure <<<
+$ node_modules/.bin/lage --help
+repro.sh: line 61: node_modules/.bin/lage: Permission denied   # exit 126 on Linux/CI
 ```
 
 ### Docker (clean isolated Linux matching CI)
@@ -112,15 +121,18 @@ FAIL: 3 bin(s) not executable — bug reproduced
 ./docker-repro.sh
 ```
 
-### What `repro.sh` does (no `chmod`, no `pnpm fetch`)
+### What the steps do (no `chmod`, no `pnpm fetch`)
 
-1. **VHD bake** — flips `packageManager` to `yarn@4.12.0`, writes the master `.yarnrc.yml`
-   (`nodeLinker: node-modules`), and runs `yarn install`. This produces the yarn
-   `node_modules` (real dirs + executable `.bin/<name>` symlinks) the agent caches.
-2. **PR build** — restores the pnpm `packageManager` + the committed `pnpm-lock.yaml`,
-   removes the yarn artifacts (the PR branch has no `yarn.lock`), and runs `pnpm install`
-   over the yarn `node_modules` with a cold store (no `.pnpm/store` exists yet). `lage`/`rumdl`
-   come out `0o644` (early-return); `typescript` stays `0o755`.
+1. **VHD bake** — `corepack yarn@4.12.0 install`. The committed `.yarnrc.yml` pins
+   `nodeLinker: node-modules`, so yarn produces a real `node_modules` (real dirs +
+   executable `.bin/<name> -> ../<pkg>/<bin>` symlinks) — what the CI agent's VHD caches.
+2. **PR build** — `corepack pnpm@11.7.0 install`. The committed `pnpm-lock.yaml` is
+   up to date and no pnpm store exists yet (cold). pnpm imports over the yarn
+   `node_modules`; `lage`/`rumdl` come out `0o644` (linkBin early-return), `typescript`
+   stays `0o755`.
+
+`package.json` has **no `packageManager` field**, so `corepack yarn@4.12.0` / `corepack
+pnpm@11.7.0` each run the requested version without the two fighting over the field.
 
 `check-bins.sh` follows each `.bin` symlink to its **target** and checks the exec bit
 (`ls -l node_modules/.bin` is misleading — a symlink's own mode is always `lrwxrwxrwx`).

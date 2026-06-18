@@ -2,7 +2,6 @@
   "name": "playground-pnpm-gvs-bin-bug",
   "version": "1.0.0",
   "private": true,
-  "packageManager": "pnpm@11.7.0",
   "description": "Repro: pnpm install over a yarn-baked node_modules with a cold global virtual store leaves cached bins non-executable (linkBin early-return skips ensureExecutable over a 0o644 store bin)",
   "dependencies": {
     "lage": "2.15.9",
