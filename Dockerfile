@@ -1,8 +1,9 @@
-# Linux + Node 24 + pnpm 11.7.0, matching office-bohemia CI. The host OS is
-# irrelevant: Docker runs this on a Linux kernel with an overlayfs/ext4 store, where
-# packages are HARD LINKED from the content-addressable store (no reflink), which is
-# the precondition for this bug. (On macOS/Windows pnpm reflink-copies into fresh
-# inodes and the store/.bin relationship differs.)
+# Linux + Node 24 + pnpm 11.7.0, matching office-bohemia CI. Use this for a clean,
+# disposable environment that won't touch any pnpm store on your host. The bug itself
+# is OS-agnostic and also reproduces natively (see ./repro.sh on macOS/WSL) because
+# `packageImportMethod: hardlink` (pnpm-workspace.yaml) keeps the store bin sharing the
+# 0o644 CAFS inode even on CoW filesystems, and the trigger (linkBin's lexical
+# early-return) does not depend on the kernel/filesystem.
 FROM node:24-bookworm
 RUN npm install -g pnpm@11.7.0
 WORKDIR /work

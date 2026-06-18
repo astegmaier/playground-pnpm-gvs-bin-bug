@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# Deterministic reproduction of the pnpm global-virtual-store bin executable-bit bug.
+# Deterministic, ORGANIC reproduction of the pnpm global-virtual-store bin
+# executable-bit bug. No manual `chmod` anywhere — the non-executable (0o644)
+# store bin is produced by a real `pnpm fetch`, exactly as a cold CI store is.
 #
-# Runs natively on any Linux, including WSL (Ubuntu) and a Docker container.
-# On macOS/Windows it will NOT reproduce (pnpm reflink-copies into fresh inodes) — use
-# ./docker-repro.sh there instead. See README.md for the full mechanism.
+# Reproduces on Linux, WSL (Ubuntu), Docker, AND macOS — the mechanism
+# (linkBin's lexical early-return) is OS-agnostic, and `packageImportMethod:
+# hardlink` (see pnpm-workspace.yaml) keeps the store bin sharing the 0o644
+# CAFS inode even on CoW filesystems (APFS/Btrfs/XFS).
+#
+# See README.md / ISSUE.md for the full mechanism.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 # --- Prerequisite checks ---------------------------------------------------------------
 
-# 1) WSL/Linux filesystem check. The repo MUST live on a native Linux filesystem (ext4),
-#    e.g. ~/ in WSL. If it's on a Windows drive mounted into WSL (/mnt/c/...), the
-#    filesystem is 9p/drvfs, which does not behave like ext4 and will not reproduce the
-#    bug. This is the #1 reason a WSL repro "doesn't work".
+# WSL/Linux filesystem check. The repo MUST live on a native filesystem (ext4/apfs),
+# NOT a Windows drive mounted into WSL (/mnt/c/...), whose 9p/drvfs layer breaks the
+# hardlink import the bug relies on.
 case "$(pwd -P)" in
   /mnt/*)
     echo "ERROR: This repo is on a Windows drive ($(pwd -P))." >&2
@@ -22,58 +26,84 @@ case "$(pwd -P)" in
     exit 2 ;;
 esac
 
-# 2) pnpm. Prefer the repo-pinned version (packageManager: pnpm@11.7.0) via corepack,
-#    which ships with Node. Fall back to whatever pnpm is on PATH (with a warning).
+# pnpm. Prefer the repo-pinned version (packageManager: pnpm@11.7.0) via corepack.
 if command -v corepack >/dev/null 2>&1; then
   corepack enable >/dev/null 2>&1 || true
 fi
 if ! command -v pnpm >/dev/null 2>&1; then
   echo "ERROR: pnpm not found. Install Node 18+ (which includes corepack), then re-run." >&2
-  echo "       e.g. in WSL Ubuntu:  sudo apt-get update && sudo apt-get install -y nodejs npm && sudo corepack enable" >&2
   exit 2
 fi
-echo "Using $(pnpm --version | sed 's/^/pnpm /') on $(uname -s) ($(df -T . | awk 'NR==2{print $2}') filesystem)"
+echo "Using pnpm $(pnpm --version) on $(uname -s)"
 echo
 
-storebin() { readlink -f "node_modules/.bin/$1"; }
+# Resolve a bin's symlink target the same way the shell does (follow the link),
+# then read the TARGET's mode (a symlink's own mode is always rwx).
+storebin() { readlink -f "node_modules/.bin/$1" 2>/dev/null || true; }
+mode() { local t; t="$(storebin "$1")"; if [ -n "$t" ] && [ -e "$t" ]; then stat -c '%a' "$t" 2>/dev/null || stat -f '%Lp' "$t"; else echo MISS; fi; }
 
-# --- The 3-step deterministic reproduction ---------------------------------------------
+# Keep the committed package.json / lockfile pristine — restore them on exit.
+cp package.json .package.json.orig
+[ -f pnpm-lock.yaml ] && cp pnpm-lock.yaml .pnpm-lock.yaml.orig || true
+cleanup() {
+  mv -f .package.json.orig package.json 2>/dev/null || true
+  [ -f .pnpm-lock.yaml.orig ] && mv -f .pnpm-lock.yaml.orig pnpm-lock.yaml 2>/dev/null || true
+  rm -rf .nm-cache
+}
+trap cleanup EXIT
 
-echo "== Step 1: normal install =="
+# Master ("cached") dependency set — what node_modules is built from and cached.
+MASTER='{"name":"playground-pnpm-gvs-bin-bug","private":true,"packageManager":"pnpm@11.7.0","dependencies":{"lage":"2.15.9","rumdl":"0.2.4"}}'
+# PR dependency set — the master set PLUS one brand-new dependency (the PR diff).
+PR='{"name":"playground-pnpm-gvs-bin-bug","private":true,"packageManager":"pnpm@11.7.0","dependencies":{"lage":"2.15.9","rumdl":"0.2.4","prettier":"3.3.3"}}'
+
+# --- The reproduction ------------------------------------------------------------------
+
+echo "== Step 1: the 'master' build — populates the node_modules that CI caches =="
 # A fresh install creates node_modules/.bin/<name>. Because .bin/<name> does not exist
 # yet, linkBin runs ensureExecutable -> bin-links fixBin -> chmod(0o755) on the store bin.
-# Everything ends up executable. This is the build that populates the cached node_modules.
-rm -rf .pnpm node_modules
+# Everything is executable. (lage/rumdl declare platform optionalDependencies — fsevents,
+# @rumdl/cli-* — which is the office-bohemia signature, but it isn't what triggers the bug.)
+printf '%s\n' "$MASTER" > package.json
+rm -rf .pnpm node_modules pnpm-lock.yaml
 pnpm install --no-frozen-lockfile >/dev/null 2>&1
-echo "   node_modules/.bin/lage target mode: $(stat -c '%a' "$(storebin lage)")  (executable)"
+echo "   lage=$(mode lage)  rumdl=$(mode rumdl)   (executable)"
 
-echo "== Step 2: force the store bins non-executable (0o644) under the existing node_modules =="
-# NOTE: this step is a STAND-IN. It directly recreates the on-disk state that triggers the
-# bug — a 0o644 store bin while node_modules/.bin/<name> already points at it — WITHOUT yet
-# proving how CI organically reaches that state. (CI builds its VHD from `master`, which runs
-# `yarn install`, then PR builds run `pnpm install` with the global virtual store over it; the
-# exact step that leaves the store bin at 0o644 is still under investigation — see
-# office-bohemia/scripts/pnpm-migration/logs/gvs/bin-shim-race-investigation.md.)
-# Because the mechanism below (linkBin's early-return) is OS-agnostic, this repro fires on
-# macOS and Windows too, not just Linux.
-for b in node_modules/.bin/*; do chmod 644 "$(readlink -f "$b")" 2>/dev/null || true; done
-echo "   node_modules/.bin/lage target mode: $(stat -c '%a' "$(storebin lage)")  (NOT executable); .bin symlink still present"
+echo
+echo "== Step 2: model the CI cache topology — cached node_modules + a COLD store =="
+# CI caches node_modules and the pnpm store INDEPENDENTLY. A build can restore a warm
+# node_modules on top of a store cache that MISSED (cold). A cold store is repopulated by
+# fetching every package fresh — and a freshly fetched bin keeps its PUBLISHED 0o644 mode:
+# `pnpm fetch` writes the store bins but NEVER chmods them (only linkBin's ensureExecutable
+# does). This is the organic source of the 0o644 store bin — no `chmod` required.
+cp -a node_modules .nm-cache                 # the node_modules cache (survives across builds)
+rm -rf .pnpm/store .pnpm/cache node_modules   # the store cache MISSED -> cold
+CI=true pnpm fetch >/dev/null 2>&1            # repopulate the cold store at published 0o644
+rm -rf node_modules && mv .nm-cache node_modules   # restore the cached node_modules
+echo "   store lage bin mode after fetch: $(mode lage)  (NOT executable); .bin/lage symlink still present"
 
-echo "== Step 3: the incremental install =="
-# linkBin sees node_modules/.bin/lage already exists and points at the correct target, so
-# it EARLY-RETURNS before ensureExecutable. fixBin never runs; the bin stays 0o644.
+echo
+echo "== Step 3: the PR build — pnpm install over (cached node_modules + cold 0o644 store) =="
+# The PR's package.json adds one new dependency (prettier) — the PR diff. The install runs.
+#  * lage/rumdl: their .bin symlink already exists and (because publicHoistPattern routes the
+#    root through linkBinsOfImporter) matches cmd.path lexically, so linkBin EARLY-RETURNS
+#    before ensureExecutable. fixBin never runs; the 0o644 store bin stays non-executable.
+#  * prettier: brand-new, no pre-existing .bin, so linkBin creates it AND runs ensureExecutable
+#    -> 0o755. The SAME install fixes the new bin but not the cached ones.
+printf '%s\n' "$PR" > package.json
 pnpm install --no-frozen-lockfile >/dev/null 2>&1
-echo "   node_modules/.bin/lage target mode: $(stat -c '%a' "$(storebin lage)")  (still NOT executable)"
+echo "   lage=$(mode lage)  rumdl=$(mode rumdl)  (cached -> still NOT executable)"
+echo "   prettier=$(mode prettier)  (new in PR -> correctly executable)"
 
 echo
 echo "== Verdict =="
 ./check-bins.sh
 echo
-echo "== Running a bin like CI does (prettier is pure-JS, no native deps) =="
-if node_modules/.bin/prettier --version >/dev/null 2>&1; then
-  echo "   prettier ran OK (bug not reproduced)"
+echo "== Running a cached bin the way CI does =="
+if node_modules/.bin/lage --help >/dev/null 2>&1; then
+  echo "   lage ran OK (bug NOT reproduced on this host)"
 else
   code=$?
-  echo "   >>> 'prettier' failed with exit $code — the 'sh: 1: <bin>: Permission denied' CI failure <<<"
+  echo "   >>> 'lage' failed with exit $code — the 'sh: 1: lage: Permission denied' CI failure <<<"
   exit 1
 fi

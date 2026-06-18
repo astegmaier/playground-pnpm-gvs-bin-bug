@@ -3,11 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "packageManager": "pnpm@11.7.0",
-  "description": "Repro: under enableGlobalVirtualStore on Linux, bins published without +x are linked non-executable",
+  "description": "Repro: under enableGlobalVirtualStore, pnpm install leaves a cached bin non-executable (linkBin early-return skips ensureExecutable over a 0o644 store bin)",
   "dependencies": {
     "lage": "2.15.9",
-    "rumdl": "0.2.4",
-    "storywright": "0.0.27-storybook7.9",
-    "prettier": "3.3.3"
+    "rumdl": "0.2.4"
   }
 }
